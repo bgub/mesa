@@ -503,6 +503,9 @@ agx_index_to_key(agx_index idx)
    return key;
 }
 
+static void agx_emit_split(agx_builder *b, agx_index *dests, agx_index vec,
+                           unsigned n);
+
 /*
  * Extract a single channel out of a vector source. We split vectors with
  * p_split so we can use the split components directly, without emitting a
@@ -516,6 +519,23 @@ agx_emit_extract(agx_builder *b, agx_index vec, unsigned channel)
                                                        agx_index_to_key(vec));
 
    assert(components != NULL && "missing agx_emit_collect_to");
+
+   if (unlikely(components == NULL)) {
+      unsigned n = agx_channels(vec);
+      if (n <= 1)
+         return vec;
+
+      /* Defensive fallback for -DNDEBUG if a multi-component SSA def escaped
+       * scalarization without populating allocated_vec. Emit a local split
+       * instead of caching into allocated_vec so dominance stays valid when
+       * vec was defined outside the current control-flow block. */
+      agx_index dests[NIR_MAX_VEC_COMPONENTS];
+      assert(n <= ARRAY_SIZE(dests));
+      for (unsigned i = 0; i < n; ++i)
+         dests[i] = agx_null();
+      agx_emit_split(b, dests, vec, n);
+      return dests[channel < n ? channel : 0];
+   }
 
    return components[channel];
 }
@@ -697,7 +717,19 @@ agx_emit_load_const(agx_builder *b, nir_load_const_instr *instr)
 {
    /* Ensure we've been scalarized and bit size lowered */
    unsigned bit_size = instr->def.bit_size;
-   assert(instr->def.num_components == 1);
+   unsigned nr = instr->def.num_components;
+   assert(nr == 1);
+
+   if (unlikely(nr > 1)) {
+      agx_index comps[NIR_MAX_VEC_COMPONENTS];
+      assert(nr <= ARRAY_SIZE(comps));
+      for (unsigned i = 0; i < nr; ++i) {
+         comps[i] = agx_mov_imm(
+            b, bit_size, nir_const_value_as_uint(instr->value[i], bit_size));
+      }
+      agx_emit_collect_to(b, agx_def_index(&instr->def), nr, comps);
+      return;
+   }
 
    /* Emit move, later passes can inline/push if useful */
    agx_mov_imm_to(b, agx_def_index(&instr->def),
@@ -11324,7 +11356,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    unsigned srcs = nir_op_infos[instr->op].num_inputs;
    unsigned sz = instr->def.bit_size;
    unsigned src_sz = srcs ? nir_src_bit_size(instr->src[0].src) : 0;
-   ASSERTED unsigned comps = instr->def.num_components;
+   unsigned comps = instr->def.num_components;
 
    assert(comps == 1 || nir_op_is_vec_or_mov(instr->op));
    assert(sz == 1 ||
@@ -11382,7 +11414,18 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       UNOP(fsinc_agx3, sinc_agx3);
       UNOP(fexp2, exp2);
 
-      UNOP(mov, mov);
+   case nir_op_mov:
+      if (unlikely(comps > 1)) {
+         agx_index idx[NIR_MAX_VEC_COMPONENTS];
+         assert(comps <= ARRAY_SIZE(idx));
+         idx[0] = s0;
+         for (unsigned i = 1; i < comps; ++i) {
+            idx[i] = agx_extract_nir_src(b, instr->src[0].src,
+                                         instr->src[0].swizzle[i]);
+         }
+         return agx_emit_collect_to(b, dst, comps, idx);
+      }
+      return agx_mov_to(b, dst, s0);
    case nir_op_u2u32:
       assert(s0.size != AGX_SIZE_64 && "64-bit u2u32 must be lowered");
       /* A pixel coordinate is at most 16 bits and
@@ -12271,6 +12314,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       return agx_emit_collect_to(b, dst, srcs, idx);
    }
 
+   case nir_op_vec5:
    case nir_op_vec8:
    case nir_op_vec16: {
       agx_index idx[NIR_MAX_VEC_COMPONENTS];
@@ -18904,10 +18948,12 @@ pre_preamble:
       bool conv_opt = false;
       NIR_PASS(conv_opt, nir, agx_nir_opt_dw_conv_3x3);
       if (conv_opt) {
+         NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
          NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
@@ -23991,9 +24037,10 @@ agx_nir_fragment_output_temporaries(nir_shader *nir, bool sink_tile_stores)
    }
    nir_progress(true, impl, nir_metadata_none);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-   NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
    return true;
 }
@@ -25168,6 +25215,59 @@ agx_nir_interlock_needs_class1(const nir_shader *nir,
           (class1_after_interlock || epilog_class1);
 }
 
+/*
+ * Ensure no multi-component phis, non-vec ALU instructions (such as vector
+ * bcsel or vector mov), or vector load_const instructions reach
+ * emit_cf_list(). Late optimization passes and post-opt entry points can
+ * re-introduce any of these after the main scalarization tail; scanning first
+ * keeps clean shaders free of extra NIR passes.
+ */
+static void
+agx_nir_ensure_scalarized(nir_shader *nir)
+{
+   bool has_vec_phi = false;
+   bool has_vec_alu = false;
+   bool has_vec_const = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            switch (instr->type) {
+            case nir_instr_type_phi:
+               if (nir_instr_as_phi(instr)->def.num_components > 1)
+                  has_vec_phi = true;
+               break;
+            case nir_instr_type_alu: {
+               const nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->def.num_components > 1 && !nir_op_is_vec(alu->op))
+                  has_vec_alu = true;
+               break;
+            }
+            case nir_instr_type_load_const:
+               if (nir_instr_as_load_const(instr)->def.num_components > 1)
+                  has_vec_const = true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   if (!has_vec_phi && !has_vec_alu && !has_vec_const)
+      return;
+
+   if (has_vec_phi)
+      NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+   if (has_vec_alu)
+      NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   if (has_vec_const)
+      NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nir_divergence_analysis(nir);
+}
+
 static bool
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
@@ -25273,6 +25373,8 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
        exec_list_length(&impl->body) > 1 && !ra_budget_cut &&
        !force_spill_pcopy_prefix)
       NIR_PASS(_, nir, nir_move_output_stores_to_end);
+
+   agx_nir_ensure_scalarized(nir);
 
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
@@ -28029,6 +28131,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_undef);
       NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
       NIR_PASS(_, nir, nir_opt_dce);
 #ifndef NDEBUG
       agx_assert_post_lower_invariants(nir, g17p, m5, g18g);
@@ -31685,6 +31788,7 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
    NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
             agx_native_half_imad(&key->dev));
    NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_opt_dce);
 #ifndef NDEBUG
    agx_assert_preoptimized_epilog_invariants(nir);
@@ -38597,8 +38701,10 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
       NIR_PASS(idiv_lowered, nir, agx_nir_lower_integer_division,
                form_preamble && agx_preamble_allowed(nir));
 
-      if (idiv_lowered || needs_bit_size)
+      if (idiv_lowered || needs_bit_size) {
          NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+      }
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                lower_load_from_texture_handle, nir_metadata_control_flow, NULL);
 
@@ -39021,6 +39127,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       if (lowered_imul64) {
          post_opt_progress = true;
          NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
          NIR_PASS(_, nir, nir_opt_dce);
       }
    }
@@ -39346,6 +39453,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       if (fma_reassoc) {
          post_opt_progress = true;
          NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
       }
@@ -39488,6 +39596,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(post_fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
          if (post_fma_reassoc) {
             NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
             NIR_PASS(_, nir, nir_opt_cse);
             NIR_PASS(_, nir, nir_opt_dce);
          }
@@ -39514,6 +39623,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                      agx_nir_reassociate_loop_invariant_fma);
             if (post_fma_reassoc) {
                NIR_PASS(_, nir, nir_opt_constant_folding);
+               NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
                NIR_PASS(_, nir, nir_opt_cse);
                NIR_PASS(_, nir, nir_opt_dce);
             }
@@ -39584,8 +39694,11 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
        agx2_compute_post || agx2_graphics_post) {
       bool forward_merged = false;
       NIR_PASS(forward_merged, nir, agx_nir_opt_forward_merge_loads);
-      if (forward_merged)
+      if (forward_merged) {
+         NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
+      }
 
       if (mesa_shader_stage_is_compute(nir->info.stage) ||
           agx2_graphics_post ||
@@ -39767,6 +39880,9 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             bool flattened = false;
             NIR_PASS(flattened, nir, nir_opt_peephole_select, &sel_opts);
             if (flattened) {
+               NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+               NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+               NIR_PASS(_, nir, nir_opt_copy_prop);
                NIR_PASS(_, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
                NIR_PASS(_, nir, nir_opt_cse);
                NIR_PASS(_, nir, nir_opt_dce);
@@ -39850,6 +39966,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                   allow_sq_pre, max_sq_pre, &info->push_count);
          if (sq_guarded) {
             NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
             NIR_PASS(_, nir, nir_opt_copy_prop);
             NIR_PASS(_, nir, nir_opt_cse);
             NIR_PASS(_, nir, nir_opt_dce);
@@ -40146,6 +40263,8 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          }
       }
    }
+
+   agx_nir_ensure_scalarized(nir);
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       nir_print_shader(nir, stdout);
